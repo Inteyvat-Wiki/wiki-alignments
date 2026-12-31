@@ -503,9 +503,9 @@ def neural_sentence_align_dp(
     device: str,
     layer_list: list[int],
     sat_model: Any | None = None,
-    lam_split: float = 0.25,
-    lam_cross: float = 0.50,
-    len_gamma: float = 0.10,
+    lam_split: float = 0.15,
+    lam_cross: float = 0.30,
+    len_gamma: float = 0.25,
     min_src_len: int = 100,
     min_tgt_len: int = 300,
     max_sents: int = 24,
@@ -587,21 +587,42 @@ def neural_sentence_align_dp(
 
 
 def load_null_head(model_id: str, hidden_size: int, device: str) -> Any | None:
-    """Load optional learned <NULL> gate head (null_head.pt) alongside a checkpoint."""
+    """Load optional learned <NULL> gate head (null_head.pt) alongside a checkpoint.
+
+    Supports both:
+      - mode="detached_bce" (v6/v6b Margin + Detached BCE alignability classifier: s_head / t_head)
+      - legacy raw-dot NullGateHead (s_null / t_null)
+    """
     head_path = Path(model_id) / "null_head.pt"
     if not head_path.exists():
         return None
     import torch
     import torch.nn as nn
 
+    raw = torch.load(head_path, map_location=device)
+    if isinstance(raw, dict) and raw.get("mode") == "detached_bce":
+        class _DetachedNullHead(nn.Module):
+            def __init__(self, hidden: int):
+                super().__init__()
+                self.mode = "detached_bce"
+                self.s_head = nn.Linear(hidden, 1)
+                self.t_head = nn.Linear(hidden, 1)
+
+        head = _DetachedNullHead(hidden_size).to(device).eval()
+        head.load_state_dict(raw["state_dict"])
+        print(f"Loaded detached BCE <NULL> gate head from {head_path}", flush=True)
+        return head
+
     class _NullGateHead(nn.Module):
         def __init__(self, hidden: int):
             super().__init__()
+            self.mode = "legacy_dot"
             self.s_null = nn.Linear(hidden, 1)
             self.t_null = nn.Linear(hidden, 1)
 
     head = _NullGateHead(hidden_size).to(device).eval()
-    head.load_state_dict(torch.load(head_path, map_location=device))
+    state = raw["state_dict"] if isinstance(raw, dict) and "state_dict" in raw else raw
+    head.load_state_dict(state)
     print(f"Loaded explicit <NULL> gate head from {head_path}", flush=True)
     return head
 
@@ -667,9 +688,12 @@ def neural_align_batch(
     null_head: Any | None = None,
     null_bias: float = 0.0,
     null_bidir: bool = False,
+    null_prob: float = 0.75,
+    null_scale: float = 12.0,
     expand_ratio: float = 0.0,
 ) -> list[list[tuple[int, int, int, int]]]:
     import torch
+    import torch.nn.functional as F
 
     layer_list = [layers] if isinstance(layers, int) else list(layers)
     enc_src = tok(
@@ -715,17 +739,29 @@ def neural_align_batch(
             continue
         vs = out_src[b, s_valid, :].float()
         vt = out_tgt[b, t_valid, :].float()
-        dot = torch.matmul(vs, vt.transpose(0, 1))
+        use_detached = null_head is not None and getattr(null_head, "mode", "") == "detached_bce"
+        if use_detached:
+            vs = F.normalize(vs, dim=-1)
+            vt = F.normalize(vt, dim=-1)
+            dot = null_scale * torch.matmul(vs, vt.transpose(0, 1))
+        else:
+            dot = torch.matmul(vs, vt.transpose(0, 1))
         if decode_mode in ("uot", "gdfa", "grow_diag"):
             prod = _decode_uot_scores(dot, tau=uot_tau, temp=uot_temp, iters=uot_iters)
             keep_s = None
             keep_t = None
             if null_head is not None:
                 with torch.no_grad():
-                    ns = null_head.s_null(vs).squeeze(-1)
-                    nt = null_head.t_null(vt).squeeze(-1)
-                    keep_s = dot >= (ns.unsqueeze(1) + null_bias)
-                    keep_t = dot >= (nt.unsqueeze(0) + null_bias)
+                    if use_detached:
+                        p_s = torch.sigmoid(null_head.s_head(vs).squeeze(-1))
+                        p_t = torch.sigmoid(null_head.t_head(vt).squeeze(-1))
+                        keep_s = (p_s >= null_prob).unsqueeze(1)
+                        keep_t = (p_t >= null_prob).unsqueeze(0)
+                    else:
+                        ns = null_head.s_null(vs).squeeze(-1)
+                        nt = null_head.t_null(vt).squeeze(-1)
+                        keep_s = dot >= (ns.unsqueeze(1) + null_bias)
+                        keep_t = dot >= (nt.unsqueeze(0) + null_bias)
                     keep = (keep_s & keep_t) if null_bidir else keep_s
                 prod_s = torch.where(keep, prod, torch.zeros_like(prod))
                 prod_t = torch.where(keep_t, prod, torch.zeros_like(prod))
@@ -988,11 +1024,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--uot-tau", type=float, default=2.0, help="KL relaxation strength for UOT decoding")
     p.add_argument("--uot-temp", type=float, default=1.5, help="Temperature for UOT decoding")
     p.add_argument("--uot-iters", type=int, default=12, help="Sinkhorn-Knopp iterations for UOT decoding")
-    p.add_argument("--null-bias", type=float, default=0.0, help="Additive margin on learned <NULL> logit when null_head.pt is present")
-    p.add_argument("--null-bidir", action="store_true", help="Require both source and target tokens to beat <NULL>")
+    p.add_argument("--null-bias", type=float, default=0.0, help="Additive margin on legacy <NULL> logit when null_head.pt is present")
+    p.add_argument("--null-bidir", action="store_true", help="Require both source and target tokens to pass the <NULL> gate")
+    p.add_argument("--null-prob", type=float, default=0.75, help="Alignability probability threshold for detached_bce null_head.pt")
+    p.add_argument("--null-scale", type=float, default=12.0, help="Cosine logit scale for detached_bce null_head.pt")
     p.add_argument("--expand-ratio", type=float, default=0.0, help="Adjacent target multi-word expansion ratio (e.g. 0.45)")
     p.add_argument("--sentence-splitter", choices=("sat", "regex"), default="sat", help="Sentence splitter for long-paragraph DP")
     p.add_argument("--sat-model", default="sat-3l-sm", help="wtpsplit SaT model name when --sentence-splitter=sat")
+    p.add_argument("--sent-model", default="", help="Optional decoupled encoder for sentence-level DP (empty reuses --model)")
     p.add_argument("--gzip", action="store_true", help="Write .json.gz files instead of .json")
     p.add_argument("--cache", default="", help="Optional SHA-1 cache JSON path for incremental builds")
     return p.parse_args()
@@ -1109,13 +1148,19 @@ def main() -> None:
         bs = max(1, args.batch_size)
         t0 = time.perf_counter()
 
-        # Expand long segments via neural sentence DP alignment (SaT + unrestricted orthogonal-penalty DP)
+        # Expand long segments via decoupled sentence encoder + SaT + unrestricted orthogonal-penalty DP
         sub_jobs: list[dict[str, Any]] = []
         parent_acc: dict[str, list[list[int]]] = {}
         dp_split_count = 0
+        has_long = any(len(b["sl"]) > 100 or len(b["tl"]) > 300 for b in to_compute)
+        sent_tok, sent_model_obj, sent_device, sent_layers = tok, model, device, layer_list
+        decoupled_sent = False
+        if has_long and args.sent_model and args.sent_model != args.model:
+            sent_tok, sent_model_obj, sent_device, sent_layers = load_neural_aligner(args.sent_model, layers)
+            decoupled_sent = True
         for b in to_compute:
             beads = (
-                neural_sentence_align_dp(b["sl"], b["tl"], tok, model, device, layer_list, sat_model=sat_model)
+                neural_sentence_align_dp(b["sl"], b["tl"], sent_tok, sent_model_obj, sent_device, sent_layers, sat_model=sat_model)
                 if (len(b["sl"]) > 100 or len(b["tl"]) > 300)
                 else [(0, b["sl"], 0, b["tl"])]
             )
@@ -1131,6 +1176,11 @@ def main() -> None:
                     "s_off": s_off,
                     "t_off": t_off,
                 })
+        if decoupled_sent:
+            del sent_model_obj, sent_tok
+            if device == "cuda":
+                import torch
+                torch.cuda.empty_cache()
         if dp_split_count:
             print(f"  Neural sentence DP split {dp_split_count} long segments -> {len(sub_jobs)} total word-align beads", flush=True)
 
@@ -1149,6 +1199,8 @@ def main() -> None:
                 null_head=null_head,
                 null_bias=args.null_bias,
                 null_bidir=args.null_bidir,
+                null_prob=args.null_prob,
+                null_scale=args.null_scale,
                 expand_ratio=args.expand_ratio,
             )
             for b, neu_edges in zip(batch, neural_batch):

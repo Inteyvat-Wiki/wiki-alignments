@@ -17,9 +17,10 @@
 
 ## 当前默认模型与最优参数
 
-- **模型**：`models/labse-qwen4-sft-14l`（`LaBSE` 6–9 层均值 + `NullGateHead` 显式 `<NULL>` 门控，7,287 条清洗补齐银标训练）
-- **解码参数**：`--layers 6,7,8,9 --decode gdfa --uot-tau 5.0 --uot-temp 0.7 --uot-iters 12 --threshold 2.0 --top-k 1 --null-bias 0.0 --null-bidir --sentence-splitter sat --sat-model sat-3l-sm`
-- **基准表现**：14 语种召回 `364/364 (100.0%)` · 未见并列列表碰撞 `3/1364 (0.22%)` · `AvgW=1.10` / `Ge3=0.9%` · Snezhnaya EN `19/19` · EN `血王女=['Knyazhna of Blood']`
+- **模型**：`models/labse-qwen4-sft-14l`（`LaBSE v6b`：6–9 层 L2 归一化余弦 + Margin Ranking Loss `m=0.20` + `BASE LaBSE` 先验锚定 + Detached BCE `NullGateHead`，7,287 条清洗补齐银标 4 ep 训练）
+- **句对齐 `[CLS]` 健康度**：`sim1` 行最大值 `0.808 / 0.859 / 0.905`（单模型兼顾分句 DP 与词对齐，无需额外 `--sent-model`）
+- **解码参数**：`--layers 6,7,8,9 --decode gdfa --uot-tau 5.0 --uot-temp 0.7 --uot-iters 12 --threshold 2.0 --top-k 1 --null-prob 0.75 --null-scale 12.0 --null-bidir --sentence-splitter sat --sat-model sat-3l-sm`
+- **基准表现**：14 语种召回 `364/364 (100.0%)` · 未见并列列表碰撞 **`1/1381 (0.07%)`**（`p=0.76` 可达 **`0/1376 = 0.00%`**）· `AvgW=1.06` / `Ge3=0.45%` · `FW_drp=37.2%` / `CW_drp=18.3%` · 卷二 `莫1/莫2 = 莫諾馬赫 / 莫諾馬赫` · `赫斯珀利德斯 = Hesperides` · EN `血王女 = ['Knyazhna of Blood']` · `SN EN = 18/19`
 
 ## 安装
 
@@ -40,7 +41,7 @@ python build_alignments.py \
   --decode gdfa \
   --uot-tau 5.0 --uot-temp 0.7 --uot-iters 12 \
   --threshold 2.0 --top-k 1 \
-  --null-bias 0.0 --null-bidir \
+  --null-prob 0.75 --null-scale 12.0 --null-bidir \
   --sentence-splitter sat --sat-model sat-3l-sm \
   --langs all --categories all --gzip \
   --cache .cache/alignments-cache.json
